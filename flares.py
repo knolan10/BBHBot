@@ -27,7 +27,7 @@ class MyException(Exception):
     pass
 
 
-# settings for flares bot
+# settings for flares bot, ie whether to run in testing mode, relative path data directory, current observing run
 args = followup_parser_args()
 testing = args.testing
 path_data = args.path_data
@@ -59,7 +59,9 @@ logger.log(logmessage)
 
 # Part 0 : load current photometry status
 logger.log("PART 0: Check status, try to submit queued requests")
-do_photometry = True  # this flag will be changed to false if we hit the 15000 request limit
+do_photometry = (
+    True  # this flag will be changed to False if we hit the 15000 request limit of ZFPS
+)
 
 followup = PhotometryLog(
     path_data,
@@ -69,13 +71,13 @@ followup = PhotometryLog(
     auth_password=zfps_auth_password,
 )
 followup.check_completed_events()  # if events are out of 200 day window, edit log so we stop checking them
-# action items :
+# action items : which to request photometry for, which to check for completed photometry
 needs_photometry_request, waiting_for_photometry = followup.check_photometry_status()
 number_pending_requests = followup.check_num_pending_zfps()
 if number_pending_requests > 15000:  # ZFPS limit
     do_photometry = False
 
-# check for queued photometry requests (if we previously hit the 15000 limit)
+# check for queued photometry requests (stored if we previously hit the 15000 limit)
 # if not testing and do_photometry:
 if do_photometry:
     queued_photometry = PhotometryCoords.retrieve_queue_photometry(path_data)
@@ -149,13 +151,13 @@ far = [x[9] for x in params]
 dateobs = [x[11] for x in params]
 dateid = [x[12] for x in params]
 a90 = [x[16] for x in params]
-mass = [x[22] for x in params]
+chirp_mass = [x[23] for x in params]
 trigger_status = Fritz(
     eventid,
     dateid,
     a90,
     far,
-    mass,
+    chirp_mass,
     allocation,
     fritz_token,
     kowalski_username,
@@ -314,7 +316,7 @@ for x in waiting_for_photometry:
         # save id to run flare analysis in the next step
         check_for_flares.append(id)
 
-
+# every time we update the photometry for an event, we will rerun our flare algorithm
 logger.log("PART 3: Flare identification")
 check_for_flares = list(set(check_for_flares))
 if len(check_for_flares) == 0:

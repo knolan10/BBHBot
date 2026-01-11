@@ -1106,7 +1106,7 @@ class PhotometryLog:
                 [
                     x
                     for x in self.photometry_pipeline["events"][id]["zfps"]
-                    if "from_queue" not in x.keys()
+                    if isinstance(x, dict) and x.keys() and "from_queue" not in x.keys()
                 ]
             )
             time_delta_thresholds = [9, 16, 23, 30, 52, 100]

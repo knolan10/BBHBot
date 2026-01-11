@@ -148,20 +148,28 @@ class GetSuperevents:
                 for item in dict["voe:VOEvent"]["What"]["Group"]
                 if item.get("@name") == "Classification"
             ]
-            prob_bbh = float(
-                [
-                    item["@value"]
-                    for item in classification[0]["Param"]
-                    if item.get("@name") == "BBH"
-                ][0]
-            )
-            prob_ter = float(
-                [
-                    item["@value"]
-                    for item in classification[0]["Param"]
-                    if item.get("@name") == "Terrestrial"
-                ][0]
-            )
+            # SSM search uses a different schema from CBC, so need to handle those
+            # FIXME: Currently use file structure as stand in for classification, make more robust
+            if "Param" not in classification[0].keys():
+                prob_bbh = 0
+                prob_ter = 0
+                superevent_id = None  # we dont want to keep tracking these
+            else:
+                # these are the CBC detections we are interested in
+                prob_bbh = float(
+                    [
+                        item["@value"]
+                        for item in classification[0]["Param"]
+                        if item.get("@name") == "BBH"
+                    ][0]
+                )
+                prob_ter = float(
+                    [
+                        item["@value"]
+                        for item in classification[0]["Param"]
+                        if item.get("@name") == "Terrestrial"
+                    ][0]
+                )
             far = float(dict["voe:VOEvent"]["What"]["Param"][9]["@value"])
             far_format = 1.0 / (far * 3.15576e7)
             skymap_url = [
@@ -193,7 +201,6 @@ class GetSuperevents:
             )
         except MyException as e:
             print(e)
-            print(response)
             logmessage = f"error loading xml: {response}: {e}"
             logger.log(logmessage, slack=False)
 
@@ -272,7 +279,9 @@ class GetSuperevents:
             response = self.read_from_gracedb(graceids, data)
         elif self.event_source == "kafka":
             response = [self.kafka_response]
-        gcn_params = [self.get_params(url) for url in response]
+        gcn_params_all = [self.get_params(url) for url in response]
+        # cut remaining non CBC
+        gcn_params = [x for x in gcn_params_all if x[0]]
         low_prob_bbh = [x for x in gcn_params if x[7] < 0.5 or x[8] > 0.3]
         params = [x for x in gcn_params if x[7] > 0.5 and x[8] < 0.3]
         logmessage = f"{len(params)} new events to process (cut {len(low_prob_bbh)} low prob bbh events)"
@@ -286,8 +295,12 @@ class GetSuperevents:
             m_total_mlp(self.path_data, d, f, dl_bns=168.0) for d, f in zip(dist, far)
         ]
         try:
-            chirpmass = [query_mchirp_gracedb(str(x[0]), self.path_data) for x in params]
-        except:
+            chirpmass = [
+                query_mchirp_gracedb(str(x[0]), self.path_data) for x in params
+            ]
+        except Exception as e:
+            logmessage = f"Error occurred: {e}"
+            logger.log(logmessage, slack=False)
             chirpmass = [0 for x in params]
         return [
             list(i) + list(j) + [k] + [chirp]
@@ -302,7 +315,7 @@ class Fritz:
         dateid,
         a90,
         far,
-        mass,
+        chirp_mass,
         allocation,
         fritz_token,
         kowalsi_username,
@@ -312,7 +325,7 @@ class Fritz:
         self.dateid = dateid
         self.a90 = a90
         self.far = far
-        self.mass = mass
+        self.chirp_mass = chirp_mass
         self.allocation = allocation
         self.fritz_token = fritz_token
         self.kowalski_username = kowalsi_username
@@ -335,7 +348,7 @@ class Fritz:
 
     # get the statistics for a potential observation plan
     def determine_trigger_status(
-        self, observation_plans, eventid, dateid, a90, far, mass
+        self, observation_plans, eventid, dateid, a90, far, chirp_mass
     ):
         matching_requests = [
             x for x in observation_plans if x["localization"]["dateobs"] == dateid
@@ -348,7 +361,7 @@ class Fritz:
                 logmessage = f"{eventid} predates trigger"
                 logger.log(logmessage, slack=False)
                 return ["correct", "predates trigger"]
-            elif far < 10 or a90 > 1000 or mass < 60:
+            elif far < 10 or a90 > 1000 or chirp_mass < 22:
                 logmessage = f"Event doesnt pass criteria - correct no plan request for {eventid}"
                 logger.log(logmessage, slack=False)
                 return ["correct", "not triggered"]
@@ -390,16 +403,14 @@ class Fritz:
             if len(plans) != 1:
                 logmessage = f"Multiple triggers: inspect {eventid}"
                 logger.log(logmessage, slack=False)
-                return ["inspect", "multiple triggers"]
-        # the not triggered case
+                plans = [plans[0]]  # take the first triggered plan
+        # the plan created but not triggered case
         else:
             plans = [
-                x
-                for x in matching_requests
-                if x["observation_plans"][0]["statistics"]
+                x for x in matching_requests if x["observation_plans"][0]["statistics"]
             ]
         if not plans:
-            if far < 10 or a90 > 1000 or mass < 60:
+            if far < 10 or a90 > 1000 or chirp_mass < 22:
                 logmessage = f"requested plan when we shouldnt have but correctly didnt trigger - parameters dont pass criteria {eventid}"
                 logger.log(logmessage, slack=False)
                 return ["correct", "not triggered"]
@@ -416,14 +427,14 @@ class Fritz:
             != 0
         ]
         if not plans_with_observations:
-            logmessage = f"generated observation plan returned zero coverage of {eventid}"
+            logmessage = (
+                f"generated observation plan returned zero coverage of {eventid}"
+            )
             logger.log(logmessage, slack=False)
             return ["correct", "not triggered"]
         # for non triggered events take the most recent plan as truth
         # if earlier plan passes criteria but later one doesn't go by the later one
-        selected_plan = max(
-            plans_with_observations, key=lambda x: x["modified"]
-        )
+        selected_plan = max(plans_with_observations, key=lambda x: x["modified"])
         observation_plan = selected_plan["observation_plans"]
         stats = observation_plan[0]["statistics"]
         total_time = stats[0]["statistics"]["total_time"]
@@ -448,7 +459,7 @@ class Fritz:
         if (
             far < 10
             or a90 > 1000
-            or mass < 60
+            or chirp_mass < 22
             or probability < 0.5
             or total_time > 5400
         ):
@@ -456,28 +467,21 @@ class Fritz:
         else:
             intended_trigger_status = "triggered"
         # compare the trigger status to the intended trigger status
-        if (
-            trigger_status == "triggered"
-            and intended_trigger_status == "triggered"
-        ):
+        if trigger_status == "triggered" and intended_trigger_status == "triggered":
             logmessage = f"triggered on {eventid}"
             logger.log(logmessage, slack=False)
             return ["correct", "triggered", total_time, probability, start]
         elif (
-            trigger_status == "triggered"
-            and intended_trigger_status == "not triggered"
+            trigger_status == "triggered" and intended_trigger_status == "not triggered"
         ):
             logmessage = f"Error: bad trigger for {eventid}"
             logger.log(logmessage, slack=False)
             return ["error", "bad trigger", total_time, probability, start]
         elif (
-            trigger_status == "not triggered"
-            and intended_trigger_status == "triggered"
+            trigger_status == "not triggered" and intended_trigger_status == "triggered"
         ):
             if serendipitious_observation:
-                logmessage = (
-                    f"Correct no trigger: serendipitous coverage for {eventid}"
-                )
+                logmessage = f"Correct no trigger: serendipitous coverage for {eventid}"
                 logger.log(logmessage, slack=False)
                 # note here we use dateid in place of plan start time bc we still want to generate future trigger cadence
                 start_proxy = (
@@ -503,7 +507,7 @@ class Fritz:
         trigger_status = [
             self.determine_trigger_status(observation_plan_requests, i, j, a, f, m)
             for i, j, a, f, m in zip(
-                self.eventid, self.dateid, self.a90, self.far, self.mass
+                self.eventid, self.dateid, self.a90, self.far, self.chirp_mass
             )
         ]
         error = [(i, x) for i, x in enumerate(trigger_status) if x[0] == "error"]
